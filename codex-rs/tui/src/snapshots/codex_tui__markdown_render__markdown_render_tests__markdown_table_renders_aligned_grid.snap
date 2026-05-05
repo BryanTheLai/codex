@@ -1,0 +1,8 @@
+---
+source: tui/src/markdown_render_tests.rs
+expression: "lines.join(\"\\n\")"
+---
+| Name  | Count |
+| ----- | ----: |
+| alpha |     2 |
+| beta  |    10 |

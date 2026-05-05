@@ -5,6 +5,8 @@
 //! transcripts show the real file target (including normalized location suffixes) and can shorten
 //! absolute paths relative to a known working directory.
 
+mod table;
+
 use crate::render::highlight::highlight_code_to_lines;
 use crate::render::line_utils::line_to_static;
 use crate::wrapping::RtOptions;
@@ -108,6 +110,7 @@ pub(crate) fn render_markdown_text_with_width_and_cwd(
 ) -> Text<'static> {
     let mut options = Options::empty();
     options.insert(Options::ENABLE_STRIKETHROUGH);
+    options.insert(Options::ENABLE_TABLES);
     let parser = Parser::new_ext(input, options);
     let mut w = Writer::new(parser, width, cwd);
     w.run();
@@ -127,6 +130,13 @@ struct LinkState {
 
 fn should_render_link_destination(dest_url: &str) -> bool {
     !is_local_path_like_link(dest_url)
+}
+
+fn is_html_break(html: &str) -> bool {
+    matches!(
+        html.trim().to_ascii_lowercase().as_str(),
+        "<br>" | "<br/>" | "<br />"
+    )
 }
 
 static COLON_LOCATION_SUFFIX_RE: LazyLock<Regex> =
@@ -172,6 +182,7 @@ where
     current_subsequent_indent: Vec<Span<'static>>,
     current_line_style: Style,
     current_line_in_code_block: bool,
+    table: Option<table::TableState>,
 }
 
 impl<'a, I> Writer<'a, I>
@@ -204,6 +215,7 @@ where
             current_subsequent_indent: Vec::new(),
             current_line_style: Style::default(),
             current_line_in_code_block: false,
+            table: None,
         }
     }
 
@@ -256,6 +268,11 @@ where
     }
 
     fn start_tag(&mut self, tag: Tag<'a>) {
+        if self.table.is_some() {
+            self.start_table_tag(tag);
+            return;
+        }
+
         match tag {
             Tag::Paragraph => self.start_paragraph(),
             Tag::Heading { level, .. } => self.start_heading(level),
@@ -277,18 +294,21 @@ where
             Tag::Strong => self.push_inline_style(self.styles.strong),
             Tag::Strikethrough => self.push_inline_style(self.styles.strikethrough),
             Tag::Link { dest_url, .. } => self.push_link(dest_url.to_string()),
+            Tag::Table(alignments) => self.start_table(alignments),
             Tag::HtmlBlock
             | Tag::FootnoteDefinition(_)
-            | Tag::Table(_)
-            | Tag::TableHead
-            | Tag::TableRow
-            | Tag::TableCell
             | Tag::Image { .. }
             | Tag::MetadataBlock(_) => {}
+            Tag::TableHead | Tag::TableRow | Tag::TableCell => {}
         }
     }
 
     fn end_tag(&mut self, tag: TagEnd) {
+        if self.table.is_some() {
+            self.end_table_tag(tag);
+            return;
+        }
+
         match tag {
             TagEnd::Paragraph => self.end_paragraph(),
             TagEnd::Heading(_) => self.end_heading(),
@@ -308,10 +328,75 @@ where
             TagEnd::Link => self.pop_link(),
             TagEnd::HtmlBlock
             | TagEnd::FootnoteDefinition
-            | TagEnd::Table
-            | TagEnd::TableHead
-            | TagEnd::TableRow
-            | TagEnd::TableCell
+            | TagEnd::Image
+            | TagEnd::MetadataBlock(_) => {}
+            TagEnd::Table | TagEnd::TableHead | TagEnd::TableRow | TagEnd::TableCell => {}
+        }
+    }
+
+    fn start_table_tag(&mut self, tag: Tag<'a>) {
+        match tag {
+            Tag::TableHead => {
+                if let Some(table) = self.table.as_mut() {
+                    table.start_head();
+                }
+            }
+            Tag::TableRow => {
+                if let Some(table) = self.table.as_mut() {
+                    table.start_row();
+                }
+            }
+            Tag::TableCell => {
+                if let Some(table) = self.table.as_mut() {
+                    table.start_cell();
+                }
+            }
+            Tag::Emphasis => self.push_inline_style(self.styles.emphasis),
+            Tag::Strong => self.push_inline_style(self.styles.strong),
+            Tag::Strikethrough => self.push_inline_style(self.styles.strikethrough),
+            Tag::Link { dest_url, .. } => self.push_link(dest_url.to_string()),
+            Tag::Paragraph
+            | Tag::Heading { .. }
+            | Tag::BlockQuote
+            | Tag::CodeBlock(_)
+            | Tag::List(_)
+            | Tag::Item
+            | Tag::HtmlBlock
+            | Tag::FootnoteDefinition(_)
+            | Tag::Table(_)
+            | Tag::Image { .. }
+            | Tag::MetadataBlock(_) => {}
+        }
+    }
+
+    fn end_table_tag(&mut self, tag: TagEnd) {
+        match tag {
+            TagEnd::TableCell => {
+                if let Some(table) = self.table.as_mut() {
+                    table.end_cell();
+                }
+            }
+            TagEnd::TableRow => {
+                if let Some(table) = self.table.as_mut() {
+                    table.end_row();
+                }
+            }
+            TagEnd::TableHead => {
+                if let Some(table) = self.table.as_mut() {
+                    table.end_head();
+                }
+            }
+            TagEnd::Table => self.end_table(),
+            TagEnd::Emphasis | TagEnd::Strong | TagEnd::Strikethrough => self.pop_inline_style(),
+            TagEnd::Link => self.pop_link(),
+            TagEnd::Paragraph
+            | TagEnd::Heading(_)
+            | TagEnd::BlockQuote
+            | TagEnd::CodeBlock
+            | TagEnd::List(_)
+            | TagEnd::Item
+            | TagEnd::HtmlBlock
+            | TagEnd::FootnoteDefinition
             | TagEnd::Image
             | TagEnd::MetadataBlock(_) => {}
         }
@@ -377,6 +462,18 @@ where
         if self.suppressing_local_link_label() {
             return;
         }
+        if self.table.is_some() {
+            let style = self.inline_styles.last().copied().unwrap_or_default();
+            for (i, line) in text.lines().enumerate() {
+                if i > 0
+                    && let Some(table) = self.table.as_mut()
+                {
+                    table.push_line_break();
+                }
+                self.push_span(Span::styled(line.to_string(), style));
+            }
+            return;
+        }
         self.line_ends_with_local_link_target = false;
         if self.pending_marker_line {
             self.push_line(Line::default());
@@ -430,6 +527,10 @@ where
         if self.suppressing_local_link_label() {
             return;
         }
+        if self.table.is_some() {
+            self.push_span(Span::from(code.into_string()).style(self.styles.code));
+            return;
+        }
         self.line_ends_with_local_link_target = false;
         if self.pending_marker_line {
             self.push_line(Line::default());
@@ -441,6 +542,27 @@ where
 
     fn html(&mut self, html: CowStr<'a>, inline: bool) {
         if self.suppressing_local_link_label() {
+            return;
+        }
+        if self.table.is_some() {
+            for (i, line) in html.lines().enumerate() {
+                if i > 0
+                    && let Some(table) = self.table.as_mut()
+                {
+                    table.push_line_break();
+                }
+                if is_html_break(line) {
+                    if let Some(table) = self.table.as_mut() {
+                        table.push_line_break();
+                    }
+                    continue;
+                }
+                let style = self.inline_styles.last().copied().unwrap_or_default();
+                self.push_span(Span::styled(line.to_string(), style));
+            }
+            if !inline && let Some(table) = self.table.as_mut() {
+                table.push_line_break();
+            }
             return;
         }
         self.line_ends_with_local_link_target = false;
@@ -463,12 +585,20 @@ where
         if self.suppressing_local_link_label() {
             return;
         }
+        if let Some(table) = self.table.as_mut() {
+            table.push_line_break();
+            return;
+        }
         self.line_ends_with_local_link_target = false;
         self.push_line(Line::default());
     }
 
     fn soft_break(&mut self) {
         if self.suppressing_local_link_label() {
+            return;
+        }
+        if let Some(table) = self.table.as_mut() {
+            table.push_line_break();
             return;
         }
         if self.line_ends_with_local_link_target {
@@ -593,6 +723,21 @@ where
         self.indent_stack.pop();
     }
 
+    fn start_table(&mut self, alignments: Vec<pulldown_cmark::Alignment>) {
+        self.flush_current_line();
+        self.table = Some(table::TableState::new(alignments));
+        self.needs_newline = false;
+    }
+
+    fn end_table(&mut self) {
+        if let Some(table) = self.table.take() {
+            for line in table.render(self.wrap_width) {
+                self.push_line(line);
+            }
+            self.needs_newline = false;
+        }
+    }
+
     fn push_inline_style(&mut self, style: Style) {
         let current = self.inline_styles.last().copied().unwrap_or_default();
         let merged = current.patch(style);
@@ -698,6 +843,10 @@ where
     }
 
     fn push_span(&mut self, span: Span<'static>) {
+        if let Some(table) = self.table.as_mut() {
+            table.push_span(span);
+            return;
+        }
         if let Some(line) = self.current_line_content.as_mut() {
             line.push_span(span);
         } else {

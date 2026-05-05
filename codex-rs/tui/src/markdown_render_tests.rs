@@ -1181,6 +1181,71 @@ fn list_item_after_simple_item_stays_compact() {
 }
 
 #[test]
+fn markdown_table_renders_aligned_grid() {
+    let md = "| Name | Count |\n| --- | ---: |\n| alpha | 2 |\n| beta | 10 |\n";
+    let text = render_markdown_text(md);
+    let lines = plain_lines(&text);
+    assert_eq!(
+        lines,
+        vec![
+            "| Name  | Count |",
+            "| ----- | ----: |",
+            "| alpha |     2 |",
+            "| beta  |    10 |",
+        ]
+    );
+    assert_snapshot!("markdown_table_renders_aligned_grid", lines.join("\n"));
+}
+
+#[test]
+fn markdown_table_preserves_inline_code_pipes() {
+    let md = "| Expression | Result |\n| --- | --- |\n| `a|b` | ok |\n";
+    let text = render_markdown_text(md);
+    assert_eq!(
+        plain_lines(&text),
+        vec![
+            "| Expression | Result |",
+            "| ---------- | ------ |",
+            "| a|b        | ok     |",
+        ]
+    );
+    assert!(
+        text.lines
+            .iter()
+            .flat_map(|line| line.spans.iter())
+            .any(|span| span.content == "a|b" && span.style == "a|b".cyan().style),
+        "inline code inside tables should keep its code style"
+    );
+}
+
+#[test]
+fn markdown_table_uses_vertical_fallback_when_too_wide() {
+    let md = "| File | Change |\n| --- | --- |\n| codex-rs/tui/src/very/long/path/markdown_render.rs | Render Markdown tables readably in the TUI |\n";
+    let text = render_markdown_text_with_width_and_cwd(md, Some(80), None);
+    assert_eq!(
+        plain_lines(&text),
+        vec![
+            "File: codex-rs/tui/src/very/long/path/markdown_render.rs",
+            "Change: Render Markdown tables readably in the TUI",
+        ]
+    );
+}
+
+#[test]
+fn markdown_table_inside_blockquote_keeps_prefix() {
+    let md = "> | Name | Count |\n> | --- | ---: |\n> | alpha | 2 |\n";
+    let text = render_markdown_text(md);
+    assert_eq!(
+        plain_lines(&text),
+        vec![
+            "> | Name  | Count |",
+            "> | ----- | ----: |",
+            "> | alpha |     2 |",
+        ]
+    );
+}
+
+#[test]
 fn markdown_render_complex_snapshot() {
     let md = r#"# H1: Markdown Streaming Test
 Intro paragraph with bold **text**, italic *text*, and inline code `x=1`.
